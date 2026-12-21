@@ -1,0 +1,385 @@
+<template>
+  <div class="page">
+    <!-- 顶部标题 -->
+    <div class="header">
+      <text class="title">环间相册</text>
+      <text class="sub" if="{{!isEmpty}}">{{totalText}} · 轻点照片查看</text>
+      <text class="sub" else>手环里的私人相册</text>
+    </div>
+
+    <!-- 照片网格：每行 2 张，96×96 圆角缩略图 -->
+    <list class="grid" if="{{!isEmpty}}" bounces="{{true}}">
+      <list-item class="row-item" for="{{rows}}" tid="key" type="row">
+        <div class="row">
+          <div class="cell" onclick="openPhoto($item.a.idx)">
+            <image class="thumb" src="{{$item.a.thumb}}"></image>
+            <text class="num">{{$item.a.no}}</text>
+          </div>
+          <div class="cell" if="{{$item.b}}" onclick="openPhoto($item.b.idx)">
+            <image class="thumb" src="{{$item.b.thumb}}"></image>
+            <text class="num">{{$item.b.no}}</text>
+          </div>
+          <div class="cell cell-holder" else></div>
+        </div>
+      </list-item>
+    </list>
+
+    <!-- 空相册引导 -->
+    <div class="empty" if="{{isEmpty}}">
+      <div class="empty-art">
+        <div class="card-back"></div>
+        <div class="card-front"></div>
+        <div class="card-sun"></div>
+        <div class="card-wave"></div>
+      </div>
+      <text class="empty-title">相册还是空的</text>
+      <text class="empty-tip">打开手机端环间传图</text>
+      <text class="empty-tip">把照片传到手环</text>
+    </div>
+
+    <!-- 底部：一键放映 + 手机传照片 -->
+    <div class="dock" if="{{!isEmpty}}">
+      <div class="dock-btn" onclick="openImport">
+        <text class="dock-text">传照片</text>
+      </div>
+    </div>
+
+    <div class="import-tip" if="{{isEmpty}}" onclick="openImport">
+      <text class="import-tip-text">点这里从手机传照片</text>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import file from '@system.file'
+import photos from '../../common/album-data.js'
+import { scan, readIndex, buildLocalPhotos, deleteLocal } from '../../common/local-album.js'
+import { mergeAlbum } from '../../common/transfer.js'
+
+function pad(n) {
+  return (n < 10 ? '0' : '') + n
+}
+
+export default {
+  private: {
+    rows: [],
+    isEmpty: true,
+    totalText: '0 张',
+    // 排序诊断：前 6 条「名字前 18 字@t」，真机接 adb 才能读，纯状态不改 UI
+    orderDbg: ''
+  },
+
+  onInit() {
+    this.render(photos || [])
+    this.reloadLocal()
+  },
+
+  onShow() {
+    // 从「手机传照片」返回时必须重扫，否则新照片要重进才出现
+    if (this._inited) this.reloadLocal()
+    this._inited = true
+  },
+
+  // 扫本地目录，把手机传来的照片并到内置相册后面
+  reloadLocal() {
+    const self = this
+    readIndex(file, function (map) {
+      scan(file, function (entries) {
+        const local = buildLocalPhotos(entries, map)
+        // 排序核对（真机看不到 console，只留在页面状态里，接 adb 才能读）：
+        // 只记名字和 t，别把 uri 数组塞进 this 造成无谓的深拷贝。
+        const dbg = []
+        for (let i = 0; i < local.length && i < 6; i++) {
+          dbg.push(String(local[i].name).substring(0, 18) + '@' + (parseInt(map[local[i].name] && map[local[i].name].t, 10) || 0))
+        }
+        self.orderDbg = dbg.join(' | ')
+        self.render(mergeAlbum(photos || [], local))
+        // 清理传输失败的残图：条带不齐的文件直接删掉，不占相册
+        if (local.incomplete && local.incomplete.length && !self._cleaning) {
+          self._cleaning = true
+          const names = local.incomplete.slice(0)
+          let ci = 0
+          const step = function () {
+            if (ci >= names.length) { self._cleaning = false; self.reloadLocal(); return }
+            const nm = names[ci++]
+            // deleteLocal 拿传入的 map 拷贝删一条再整份写回 index：
+            // 若每块都传同一个过期 map，后一块的写回会把前一块的条目复活，
+            // reload 后又报 incomplete，可能无限循环。每删一块同步从 map
+            // 删掉该条目，下一块拿到的就是最新快照，一轮清完。
+            deleteLocal(file, nm, map, function () {
+              delete map[nm]
+              step()
+            })
+          }
+          step()
+        }
+      })
+    })
+  },
+
+  render(src) {
+    const list = []
+    for (let i = 0; i < src.length; i++) {
+      const p = src[i] || {}
+      list.push({
+        idx: i,
+        no: pad(i + 1),
+        title: p.title || '',
+        src: p.src || '',
+        thumb: p.thumb || p.src || ''
+      })
+    }
+    const rows = []
+    for (let i = 0; i < list.length; i += 2) {
+      rows.push({
+        key: 'r' + i,
+        a: list[i],
+        b: (i + 1 < list.length) ? list[i + 1] : null
+      })
+    }
+    this.rows = rows
+    this.isEmpty = list.length === 0
+    this.totalText = list.length + ' 张'
+  },
+
+  openPhoto(idx) {
+    let start = 0
+    if (typeof idx === 'number' && idx >= 0) {
+      start = idx
+    } else if (idx && typeof idx.idx === 'number') {
+      start = idx.idx
+    }
+    router.push({
+      uri: '/pages/viewer',
+      params: {
+        start: String(start),
+        auto: '0'
+      }
+    })
+  },
+
+  openImport() {
+    router.push({ uri: '/pages/importer' })
+  },
+
+  startShow() {
+    router.push({
+      uri: '/pages/viewer',
+      params: {
+        start: '0',
+        auto: '1'
+      }
+    })
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  background-color: #000000;
+}
+
+/* ---------- 顶部 ---------- */
+.header {
+  width: 212px;
+  flex-shrink: 0;
+  padding-top: 46px;
+  padding-bottom: 10px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.title {
+  font-size: 25px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.sub {
+  margin-top: 5px;
+  font-size: 12px;
+  color: #7e8590;
+}
+
+/* ---------- 缩略图网格 ---------- */
+.grid {
+  width: 212px;
+  height: 292px;
+  flex-shrink: 0;
+}
+
+.row-item {
+  width: 212px;
+  height: 106px;
+}
+
+.row {
+  width: 212px;
+  height: 96px;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.cell {
+  width: 96px;
+  height: 96px;
+  margin-left: 4px;
+  margin-right: 4px;
+  border-radius: 20px;
+  background-color: #16181d;
+}
+
+.cell-holder {
+  background-color: #000000;
+}
+
+.thumb {
+  width: 96px;
+  height: 96px;
+  border-radius: 20px;
+  object-fit: cover;
+}
+
+.num {
+  position: absolute;
+  left: 6px;
+  top: 73px;
+  font-size: 10px;
+  color: #ffffff;
+  background-color: rgba(0, 0, 0, 0.55);
+  border-radius: 7px;
+  padding: 2px 5px;
+}
+
+/* ---------- 空状态 ---------- */
+.empty {
+  width: 212px;
+  margin-top: 24px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.empty-art {
+  width: 96px;
+  height: 96px;
+  border-radius: 24px;
+  background-color: #0f1218;
+}
+
+.card-back {
+  position: absolute;
+  left: 18px;
+  top: 12px;
+  width: 52px;
+  height: 64px;
+  border-radius: 10px;
+  background-color: #1b2430;
+}
+
+.card-front {
+  position: absolute;
+  left: 28px;
+  top: 20px;
+  width: 52px;
+  height: 64px;
+  border-radius: 10px;
+  background-color: #2a3a52;
+}
+
+.card-sun {
+  position: absolute;
+  left: 58px;
+  top: 29px;
+  width: 14px;
+  height: 14px;
+  border-radius: 7px;
+  background-color: #ffb86b;
+}
+
+.card-wave {
+  position: absolute;
+  left: 36px;
+  top: 58px;
+  width: 36px;
+  height: 8px;
+  border-radius: 4px;
+  background-color: #4b6587;
+}
+
+.empty-title {
+  margin-top: 16px;
+  font-size: 15px;
+  font-weight: bold;
+  color: #e8eaed;
+}
+
+.empty-tip {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #7e8590;
+}
+
+/* ---------- 底部放映按钮 ---------- */
+.dock {
+  position: absolute;
+  left: 0;
+  top: 440px;
+  width: 212px;
+  height: 40px;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.dock-btn {
+  width: 92px;
+  height: 36px;
+  margin-left: 3px;
+  margin-right: 3px;
+  border-radius: 18px;
+  background-color: #ff7a45;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.dock-ghost {
+  background-color: #23262d;
+}
+
+.dock-text {
+  font-size: 13px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.dock-ghost-text {
+  color: #e8eaed;
+}
+
+/* 空相册时的传图引导 */
+.import-tip {
+  position: absolute;
+  left: 26px;
+  top: 400px;
+  width: 160px;
+  height: 34px;
+  border-radius: 17px;
+  background-color: #ff7a45;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.import-tip-text {
+  font-size: 13px;
+  font-weight: bold;
+  color: #ffffff;
+}
+</style>

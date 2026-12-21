@@ -1,0 +1,510 @@
+<template>
+  <div class="page">
+    <div class="head">
+      <text class="title">手机传照片</text>
+      <text class="sub">{{statusText}}</text>
+    </div>
+
+    <div class="stage">
+      <div class="ring">
+        <div class="ring-fill" style="{{ringStyle}}"></div>
+        <div class="ring-hole">
+          <text class="pct">{{pctText}}</text>
+        </div>
+      </div>
+      <text class="file" if="{{curName}}">{{curName}}</text>
+      <text class="file" else>等待手机发送…</text>
+      <text class="hint">{{hintText}}</text>
+    </div>
+
+    <div class="stat">
+      <text class="stat-text">本次已收 {{doneCount}} 张 · 相册共 {{totalCount}} 张 · 已发 {{txOk}} 帧</text>
+      <text class="diag" if="{{diag}}">{{diag}}</text>
+    </div>
+
+    <div class="dock">
+      <div class="btn" onclick="goBack">
+        <text class="btn-text">返回</text>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+import router from '@system.router'
+import file from '@system.file'
+import ic from '@system.interconnect'
+import vibrator from '@system.vibrator'
+import photos from '../../common/album-data.js'
+import { createSession, parseFrame, PROTO_V } from '../../common/transfer.js'
+import { readIndex, writeIndex, scan, buildLocalPhotos } from '../../common/local-album.js'
+
+export default {
+  private: {
+    statusText: '正在建立连接…',
+    hintText: '保持手机 App 在前台',
+    curName: '',
+    pctText: '0%',
+    ringStyle: 'width:0px;height:120px;',
+    doneCount: 0,
+    totalCount: 0,
+    txOk: 0,
+    connected: false,
+    diag: ''
+  },
+
+  // 把内部错误码翻成人话；保留原始尾巴，便于对日志
+  whyText(code) {
+    const c = String(code || '')
+    if (c.indexOf('write-throw') === 0) return '写盘被拒' + (c.length > 12 ? '（' + c.substring(12, 40) + '）' : '')
+    if (c.indexOf('finalize-') === 0) return '改名失败' + (c.length > 9 ? '（' + c.substring(9, 36) + '）' : '')
+    if (c === 'size-mismatch') return '字节数不符'
+    if (c === 'no-body') return '内存不足'
+    if (c === 'no-session') return '会话已断'
+    if (c === 'bad-seq') return '分片序号乱'
+    return c
+  },
+
+  onInit() {
+    this.conn = null
+    this.session = null
+    this.meta = {}
+    this.pct = 0
+    this.txOk = 0
+    this._needAt = 0
+    this.attach()
+    this.refreshCount()
+    // 心跳不等 onopen：实测被手机 launchWearApp 拉起时 onopen 常常不触发，
+    // 只靠 onopen 起心跳就永远不回 hello/pong，手机端就显示「手环没应答」。
+    this.keepAlive()
+  },
+
+  onDestroy() {
+    this.closeConn()
+  },
+
+  onBackPress() {
+    this.goBack()
+    return true
+  },
+
+  goBack() {
+    this.closeConn()
+    router.back()
+  },
+
+  // ---------- 连接 ----------
+
+  attach() {
+    let c = null
+    try {
+      c = ic.instance()
+    } catch (e) {
+      this.statusText = '本机不支持互联通道'
+      this.hintText = '需要固件 3.1.28 及以上'
+      return
+    }
+    this.conn = c
+    const self = this
+
+    // 会话必须先建好，再挂 onmessage；否则第一帧 begin 可能落在 session 还没赋值的空档里，
+    // 页面直接抛异常 → 缓存里没有会话 → 后面的 chunk 全部 no-session。
+    this.session = createSession({
+      file: file,
+      reply: function (o) {
+        self.say(o)
+      },
+      onDone: function (info) {
+        self.onFileDone(info)
+      },
+      onError: function (code) {
+        self.statusText = '接收失败：' + self.whyText(code)
+        self.hintText = '已通知手机重发，别退出本页'
+        // 完整原因留在 hint 下方，真机截图能直接看清是哪一路退化失败
+        self.diag = String(code || '')
+      }
+    })
+
+    c.onopen = function () {
+      self.connected = true
+      if (!self.session || !self.session.state()) {
+        self.statusText = '已连接，等待手机发送'
+        self.hintText = '在手机 App 里选照片点发送'
+      }
+      self.say({ v: PROTO_V, k: 'hello', st: 'ready' })
+      self.keepAlive()
+    }
+    c.onclose = function () {
+      self.connected = false
+      self.statusText = '连接已断开'
+      self.hintText = '点返回后重新进入本页'
+    }
+    c.onerror = function () {
+      self.connected = false
+      self.statusText = '连接出错'
+      self.hintText = '重新进入本页再试'
+    }
+    c.onmessage = function (raw) {
+      try {
+        self.onFrame(raw)
+      } catch (e) {
+        // 单帧异常不能把连接打死：吃掉并回一句，手机那边会整张重来
+        self.statusText = '帧处理异常'
+        self.hintText = '手机重发中…'
+      }
+    }
+
+    this.say({ v: PROTO_V, k: 'hello', st: 'ready' })
+  },
+
+  // 只要本页还活着就喊 hello；手机拿到 hello 就知道可以开始传了。
+  // 但不能一直 2.5 s 喊下去：传完之后页面还开着时，这会变成无意义的蓝牙轮询，
+  // 而且「已发」数字会一直涨，看着像在漏东西。
+  // 退避：头 20 s 2.5 s 一次（等手机连）→ 2 min 内 8 s 一次 → 之后 15 s 一次保活，不再往上顶。
+  keepAlive() {
+    const self = this
+    if (this._ka) return
+    this._kaStart = Date.now()
+    this._kaLast = 0
+    this._ka = setInterval(function () {
+      if (!self.conn) return
+      // 传输中不必插话，两帧之间有空隙时补一条即可
+      if (self.session && self.session.state()) return
+      const now = Date.now()
+      const alive = now - self._kaStart
+      const gap = alive < 20000 ? 2500 : (alive < 120000 ? 8000 : 15000)
+      if (now - self._kaLast < gap - 200) return
+      self._kaLast = now
+      self.say({ v: PROTO_V, k: 'hello', st: 'ready' })
+    }, 1000)
+  },
+
+  closeConn() {
+    if (this._ka) {
+      clearInterval(this._ka)
+      this._ka = null
+    }
+    if (this.conn && typeof this.conn.close === 'function') {
+      try {
+        this.conn.close()
+      } catch (e) {}
+    }
+    this.conn = null
+  },
+
+  // 发送帧。真机实证：手环端 conn.send 的 data 必须是对象，
+  // 框架会自己序列化；塞 string 会被当成普通字符串帧，手机端 JSON.parse 出来仍是字符串，
+  // 表现就是「手环没应答 / 回执照样丢」。所以主用对象，失败才退化成字符串补一次。
+  say(o) {
+    if (!this.conn) return
+    const self = this
+    try {
+      this.conn.send({
+        data: o,
+        success() {
+          self.txOk = (self.txOk || 0) + 1
+        },
+        fail() {
+          self.sayRaw(o)
+        }
+      })
+    } catch (e) {
+      this.sayRaw(o)
+    }
+  },
+
+  sayRaw(o) {
+    if (!this.conn) return
+    try {
+      this.conn.send({
+        data: JSON.stringify(o),
+        success() {},
+        fail() {}
+      })
+    } catch (e) {}
+  },
+  // ---------- 收帧 ----------
+
+  onFrame(raw) {
+    const o = parseFrame(raw)
+    if (!o) return
+    // 任何一帧进来都说明通道是通的，顺手把心跳挂上（onopen 没来也不怕）
+    this.keepAlive()
+    if (!this.connected) this.connected = true
+    this._gotAny = true
+
+    if (o.k === 'begin') {
+      this.curName = String(o.name || '')
+      // 切片图按整张算进度：一张图的所有条带共用一次 0→100%
+      this._tileTotal = 1
+      this._tileIdx = 0
+      const tm = String(o.title || '').match(/T(\d+)x(\d+)/)
+      const nm = this.curName.match(/_([a-y])\.jpg$/)
+      if (tm && nm) {
+        this._tileTotal = parseInt(tm[1], 10) * parseInt(tm[2], 10)
+        this._tileIdx = nm[1].charCodeAt(0) - 97
+      }
+      this.pct = Math.floor(this._tileIdx * 100 / this._tileTotal)
+      this.syncRing()
+      this.statusText = '准备接收…'
+      this.hintText = '别退出本页，传完自动入库'
+      const ok = this.session.handle(o)
+      if (!ok) {
+        this.curName = ''
+        this.pct = 0
+        this.syncRing()
+      }
+      return
+    }
+    if (o.k === 'chunk') {
+      // 没有会话就说明 begin 丢了：明确喊手机「整张重来」
+      const st0 = this.session.state()
+      if (!st0) {
+        this.session.handle(o)   // 会回 err:no-session
+        // need 只喊一次：手机收到就会整张重发，连喊会把重发也打断
+        if (!this._needAt || Date.now() - this._needAt > 1500) {
+          this._needAt = Date.now()
+          this.say({ v: PROTO_V, k: 'need', why: 'no-session' })
+        }
+        this.statusText = '接收失败：no-session'
+        this.hintText = '已让手机从头重发这张'
+        return
+      }
+      if (this.statusText.indexOf('准备') === 0 || this.statusText.indexOf('接收失败') === 0) {
+        this.statusText = '正在接收…'
+        this.hintText = '别退出本页，传完自动入库'
+      }
+      const ok = this.session.handle(o)
+      if (ok) {
+        const st = this.session.state()
+        if (st && st.size > 0) {
+          const frac = st.size > 0 ? st.got / st.size : 0
+          this.pct = Math.min(99, Math.floor(((this._tileIdx || 0) + frac) * 100 / (this._tileTotal || 1)))
+          this.syncRing()
+        }
+      }
+      return
+    }
+    if (o.k === 'end') {
+      this.session.handle(o)
+      return
+    }
+    if (o.k === 'abort') {
+      this.session.handle(o)
+      this.pct = 0
+      this.curName = ''
+      this.syncRing()
+      this.statusText = '传输已取消'
+      return
+    }
+    if (o.k === 'ping') {
+      this.session.handle(o)
+      return
+    }
+    if (o.k === 'hi') {
+      this.say({ v: PROTO_V, k: 'hello', st: 'ready' })
+    }
+  },
+
+  onFileDone(info) {
+    const name = info.name
+    this.diag = ''
+    this.meta[name] = {
+      title: info.title || name.replace(/\.jpe?g$/i, ''),
+      w: info.w || 212,
+      h: info.h || 283,
+      size: info.size || 0,
+      t: Date.now()
+    }
+    const self = this
+    // 中间条带只记内存，不写索引、不扫目录（防重启/防卡）；
+    // 但第一块例外：它一落盘就先写一次索引（meta 里已含 _a 的 T 标记 title），
+    // 这样传输中断/重启后首页能凭索引识别出不完整组并清理残图，
+    // 不会留下无索引、识别不了的孤儿条带。最后一块照常写完整索引。
+    const isLast = !this._tileTotal || this._tileIdx >= this._tileTotal - 1
+    const isFirst = this._tileTotal > 1 && this._tileIdx === 0
+    if (!isLast) {
+      if (isFirst) {
+        // 只写索引，不 refreshCount：refresh 的回调若覆盖 this.meta，
+        // 会把后续已收条带的条目冲掉。UI 立即更新，不等写回调，
+        // 免得回调晚到时把下一块的 curName/进度清掉。
+        writeIndex(file, this.meta, function (ok) {
+          if (!ok) self.diag = 'index-write-fail（照片已落盘，但索引没写进去）'
+        })
+      }
+      this.doneCount = this.doneCount + 1
+      this.pct = Math.floor((this._tileIdx + 1) * 100 / this._tileTotal)
+      this.syncRing()
+      this.statusText = '正在接收…'
+      this.curName = ''
+      return
+    }
+    writeIndex(file, this.meta, function (ok) {
+      // 索引写不进去，首页就只能靠 list 枚举。真机上 list 可能回空，
+      // 那样照片明明在却看不见，所以这里必须把失败明说出来。
+      if (!ok) self.diag = 'index-write-fail（照片已落盘，但索引没写进去）'
+      self.doneCount = self.doneCount + 1
+      const lastTile = !self._tileTotal || self._tileIdx >= self._tileTotal - 1
+      self.pct = lastTile ? 100 : Math.floor((self._tileIdx + 1) * 100 / self._tileTotal)
+      self.syncRing()
+      self.statusText = lastTile ? '已收到 ' + name.replace(/_[a-y]\.jpg$/, '.jpg') : '正在接收…'
+      self.hintText = lastTile ? '可以继续发下一张' : '别退出本页，传完自动入库'
+      self.curName = ''
+      if (lastTile && vibrator) {
+        try {
+          vibrator.vibrate({ duration: 60 })
+        } catch (e) {}
+      }
+      self.refreshCount()
+    })
+  },
+
+  syncRing() {
+    const d = 120
+    const p = Math.max(0, Math.min(100, this.pct))
+    this.pctText = p + '%'
+    this.ringStyle = 'width:' + Math.round(d * p / 100) + 'px;height:' + d + 'px;'
+  },
+
+  refreshCount() {
+    const self = this
+    readIndex(file, function (map) {
+      // 合并而非覆盖：readIndex 回来之前新收条带可能已写进 self.meta，
+      // 直接覆盖会把它们冲掉，最后一块写索引时就缺条目、整组被当残图清掉。
+      // 以磁盘索引为底、内存里的新条目盖上去。
+      const merged = map || {}
+      for (const k in self.meta) {
+        if (Object.prototype.hasOwnProperty.call(self.meta, k)) merged[k] = self.meta[k]
+      }
+      self.meta = merged
+      scan(file, function (entries) {
+        const local = buildLocalPhotos(entries, self.meta)
+        self.totalCount = local.length + (photos ? photos.length : 0)
+      })
+    })
+  }
+}
+</script>
+
+<style>
+.page {
+  width: 212px;
+  height: 520px;
+  flex-direction: column;
+  align-items: center;
+  background-color: #000000;
+}
+
+.head {
+  width: 212px;
+  padding-top: 42px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.title {
+  font-size: 21px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.sub {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #9aa1ab;
+}
+
+.stage {
+  width: 212px;
+  margin-top: 14px;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ring {
+  width: 120px;
+  height: 120px;
+  border-radius: 60px;
+  background-color: #14171d;
+  flex-direction: row;
+  align-items: center;
+  overflow: hidden;
+}
+
+.ring-fill {
+  background-color: #ff7a45;
+}
+
+.ring-hole {
+  position: absolute;
+  left: 34px;
+  top: 34px;
+  width: 52px;
+  height: 52px;
+  border-radius: 26px;
+  background-color: #000000;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.pct {
+  font-size: 15px;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.file {
+  margin-top: 12px;
+  font-size: 12px;
+  color: #e8eaed;
+}
+
+.hint {
+  margin-top: 5px;
+  font-size: 10px;
+  color: #6f7681;
+}
+
+.stat {
+  margin-top: 10px;
+}
+
+.stat-text {
+  font-size: 11px;
+  color: #9aa1ab;
+}
+
+.diag {
+  margin-top: 3px;
+  font-size: 9px;
+  color: #ff7a45;
+}
+
+.dock {
+  position: absolute;
+  left: 0;
+  top: 438px;
+  width: 212px;
+  height: 42px;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.btn {
+  width: 132px;
+  height: 38px;
+  border-radius: 19px;
+  background-color: #23262d;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.btn-text {
+  font-size: 15px;
+  font-weight: bold;
+  color: #ffffff;
+}
+</style>
