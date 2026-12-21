@@ -1,0 +1,18 @@
+{
+  "name": "huanjian-album",
+  "version": "1.0.0",
+  "description": "环间相册 —— 小米手环 10（Xiaomi Vela JS 应用）本地相册快应用",
+  "engines": {
+    "node": ">=16"
+  },
+  "scripts": {
+    "start": "aiot start --watch",
+    "build": "aiot build --enable-jsc",
+    "release": "aiot release --enable-jsc",
+    "lint": "eslint --format codeframe --fix --ext .ux,.js src/"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/jsc": "^1.0.3",
+    "aiot-toolkit": "^2.0.5"
+  }
+}

@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.log('huanjian-album created')
+  },
+  onDestroy() {
+    console.log('huanjian-album destroyed')
+  }
+}
+</script>
